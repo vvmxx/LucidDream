@@ -1,0 +1,700 @@
+name: Build APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/luciddream
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "LucidDream"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.example.luciddream"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.example.luciddream"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+          }
+
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.foundation:foundation-layout")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.3")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.work:work-runtime-ktx:2.9.1")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+              <application
+                  android:label="Осознанные сны"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/luciddream/Data.kt <<'EOF'
+          package com.example.luciddream
+
+          import android.app.Application
+          import android.content.Context
+          import android.util.AtomicFile
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.setValue
+          import androidx.lifecycle.AndroidViewModel
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.time.LocalDate
+
+          data class Dream(
+              val id: Long = System.currentTimeMillis(),
+              val date: LocalDate = LocalDate.now(),
+              val title: String = "",
+              val text: String = "",
+              val signs: List<String> = emptyList(),
+              val lucid: Boolean = false,
+              val clarity: Int = 3
+          )
+
+          class DreamStore(context: Context) {
+              private val raw = File(context.filesDir, "dreams.json")
+              private val file = AtomicFile(raw)
+
+              fun load(): List<Dream> {
+                  if (!raw.exists()) return emptyList()
+                  val array = JSONArray(String(file.readFully(), Charsets.UTF_8))
+                  return (0 until array.length()).map { i ->
+                      val o = array.getJSONObject(i)
+                      val s = o.getJSONArray("signs")
+                      Dream(
+                          id = o.getLong("id"),
+                          date = LocalDate.parse(o.getString("date")),
+                          title = o.getString("title"),
+                          text = o.getString("text"),
+                          signs = (0 until s.length()).map { s.getString(it) },
+                          lucid = o.getBoolean("lucid"),
+                          clarity = o.getInt("clarity")
+                      )
+                  }
+              }
+
+              fun save(dreams: List<Dream>) {
+                  val array = JSONArray()
+                  dreams.forEach { d ->
+                      array.put(
+                          JSONObject()
+                              .put("id", d.id)
+                              .put("date", d.date.toString())
+                              .put("title", d.title)
+                              .put("text", d.text)
+                              .put("signs", JSONArray(d.signs))
+                              .put("lucid", d.lucid)
+                              .put("clarity", d.clarity)
+                      )
+                  }
+                  val out = file.startWrite()
+                  try {
+                      out.write(array.toString().toByteArray(Charsets.UTF_8))
+                      file.finishWrite(out)
+                  } catch (e: Exception) {
+                      file.failWrite(out)
+                      throw e
+                  }
+              }
+          }
+
+          class DreamViewModel(app: Application) : AndroidViewModel(app) {
+              private val store = DreamStore(app)
+
+              var dreams by mutableStateOf(store.load())
+                  private set
+
+              var editing by mutableStateOf<Dream?>(null)
+
+              fun save(dream: Dream) {
+                  dreams = (dreams.filter { it.id != dream.id } + dream)
+                      .sortedByDescending { it.id }
+                  store.save(dreams)
+                  editing = null
+              }
+
+              fun delete(id: Long) {
+                  dreams = dreams.filter { it.id != id }
+                  store.save(dreams)
+                  editing = null
+              }
+
+              fun exists(id: Long) = dreams.any { it.id == id }
+
+              fun streak(): Int {
+                  val days = dreams.map { it.date }.toSet()
+                  var day = LocalDate.now()
+                  if (day !in days) day = day.minusDays(1)
+                  var count = 0
+                  while (day in days) {
+                      count++
+                      day = day.minusDays(1)
+                  }
+                  return count
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/luciddream/Reminders.kt <<'EOF'
+          package com.example.luciddream
+
+          import android.annotation.SuppressLint
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.Context
+          import android.content.Intent
+          import androidx.core.app.NotificationCompat
+          import androidx.core.app.NotificationManagerCompat
+          import androidx.work.ExistingPeriodicWorkPolicy
+          import androidx.work.PeriodicWorkRequestBuilder
+          import androidx.work.WorkManager
+          import androidx.work.Worker
+          import androidx.work.WorkerParameters
+          import java.time.LocalTime
+          import java.util.concurrent.TimeUnit
+
+          data class ReminderSettings(
+              val enabled: Boolean = false,
+              val interval: Int = 2,
+              val from: Int = 9,
+              val to: Int = 22
+          )
+
+          object Reminders {
+              private const val WORK = "reality_check"
+              private const val CHANNEL = "reality_check"
+
+              private val phrases = listOf(
+                  "Ты сейчас спишь? Посмотри на свои руки.",
+                  "Зажми нос и попробуй вдохнуть.",
+                  "Прочитай любой текст, отвернись и прочитай снова.",
+                  "Как ты здесь оказался? Вспомни последние 10 минут.",
+                  "Есть ли вокруг что-то странное?"
+              )
+
+              private fun prefs(c: Context) =
+                  c.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+              fun load(c: Context): ReminderSettings {
+                  val p = prefs(c)
+                  return ReminderSettings(
+                      p.getBoolean("enabled", false),
+                      p.getInt("interval", 2),
+                      p.getInt("from", 9),
+                      p.getInt("to", 22)
+                  )
+              }
+
+              fun apply(c: Context, s: ReminderSettings) {
+                  prefs(c).edit()
+                      .putBoolean("enabled", s.enabled)
+                      .putInt("interval", s.interval)
+                      .putInt("from", s.from)
+                      .putInt("to", s.to)
+                      .apply()
+
+                  val wm = WorkManager.getInstance(c)
+                  if (!s.enabled) {
+                      wm.cancelUniqueWork(WORK)
+                      return
+                  }
+                  val hours = s.interval.toLong()
+                  val request = PeriodicWorkRequestBuilder<RealityCheckWorker>(hours, TimeUnit.HOURS)
+                      .setInitialDelay(hours, TimeUnit.HOURS)
+                      .build()
+                  wm.enqueueUniquePeriodicWork(
+                      WORK, ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE, request
+                  )
+              }
+
+              @SuppressLint("MissingPermission")
+              fun show(c: Context) {
+                  val manager = NotificationManagerCompat.from(c)
+                  if (!manager.areNotificationsEnabled()) return
+
+                  manager.createNotificationChannel(
+                      NotificationChannel(
+                          CHANNEL, "Проверки реальности", NotificationManager.IMPORTANCE_DEFAULT
+                      )
+                  )
+                  val open = PendingIntent.getActivity(
+                      c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val phrase = phrases.random()
+                  manager.notify(
+                      1,
+                      NotificationCompat.Builder(c, CHANNEL)
+                          .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                          .setContentTitle("Проверка реальности")
+                          .setContentText(phrase)
+                          .setStyle(NotificationCompat.BigTextStyle().bigText(phrase))
+                          .setContentIntent(open)
+                          .setAutoCancel(true)
+                          .build()
+                  )
+              }
+          }
+
+          class RealityCheckWorker(c: Context, params: WorkerParameters) : Worker(c, params) {
+              override fun doWork(): Result {
+                  val s = Reminders.load(applicationContext)
+                  if (s.enabled && LocalTime.now().hour in s.from until s.to) {
+                      Reminders.show(applicationContext)
+                  }
+                  return Result.success()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/luciddream/MainActivity.kt <<'EOF'
+          package com.example.luciddream
+
+          import android.Manifest
+          import android.content.ActivityNotFoundException
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.AlarmClock
+          import android.widget.Toast
+          import androidx.activity.ComponentActivity
+          import androidx.activity.SystemBarStyle
+          import androidx.activity.compose.BackHandler
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.activity.viewModels
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.runtime.saveable.rememberSaveable
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.dp
+          import java.time.LocalTime
+          import java.time.format.DateTimeFormatter
+          import kotlin.math.roundToInt
+
+          private val NightColors = darkColorScheme(
+              primary = Color(0xFFB39DFF),
+              onPrimary = Color(0xFF1E1147),
+              background = Color(0xFF0E0B1F),
+              surface = Color(0xFF0E0B1F),
+              surfaceVariant = Color(0xFF211B3D),
+              onBackground = Color(0xFFE8E3FF),
+              onSurface = Color(0xFFE8E3FF),
+              onSurfaceVariant = Color(0xFFCBC3E8)
+          )
+
+          private val dateFormat = DateTimeFormatter.ofPattern("dd.MM.yyyy")
+          private val timeFormat = DateTimeFormatter.ofPattern("HH:mm")
+
+          class MainActivity : ComponentActivity() {
+              private val vm: DreamViewModel by viewModels()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val bars = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                  enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+                  setContent {
+                      MaterialTheme(colorScheme = NightColors) { App(vm) }
+                  }
+              }
+          }
+
+          @Composable
+          fun App(vm: DreamViewModel) {
+              var tab by rememberSaveable { mutableStateOf(0) }
+              val editing = vm.editing
+
+              if (editing != null) {
+                  Surface(Modifier.fillMaxSize()) { EditorScreen(vm, editing) }
+                  return
+              }
+
+              val tabs = listOf("📖" to "Дневник", "🔔" to "Практика", "🧠" to "Техники", "📊" to "Итоги")
+              Scaffold(
+                  bottomBar = {
+                      NavigationBar {
+                          tabs.forEachIndexed { i, (icon, label) ->
+                              NavigationBarItem(
+                                  selected = tab == i,
+                                  onClick = { tab = i },
+                                  icon = { Text(icon) },
+                                  label = { Text(label) }
+                              )
+                          }
+                      }
+                  },
+                  floatingActionButton = {
+                      if (tab == 0) {
+                          ExtendedFloatingActionButton(onClick = { vm.editing = Dream() }) {
+                              Text("+ Записать сон")
+                          }
+                      }
+                  }
+              ) { padding ->
+                  Box(Modifier.padding(padding).fillMaxSize()) {
+                      when (tab) {
+                          0 -> JournalScreen(vm)
+                          1 -> PracticeScreen()
+                          2 -> TechniquesScreen()
+                          else -> StatsScreen(vm)
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun JournalScreen(vm: DreamViewModel) {
+              if (vm.dreams.isEmpty()) {
+                  Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+                      Text("Здесь появятся ваши сны. Записывайте их сразу после пробуждения.")
+                  }
+                  return
+              }
+              LazyColumn(
+                  contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, 96.dp),
+                  verticalArrangement = Arrangement.spacedBy(12.dp)
+              ) {
+                  items(vm.dreams, key = { it.id }) { d ->
+                      Card(Modifier.fillMaxWidth().clickable { vm.editing = d }) {
+                          Column(Modifier.padding(16.dp)) {
+                              Text(
+                                  d.date.format(dateFormat) + if (d.lucid) "  •  ✨ осознанный" else "",
+                                  style = MaterialTheme.typography.labelMedium,
+                                  color = MaterialTheme.colorScheme.primary
+                              )
+                              Text(
+                                  d.title.ifBlank { "Без названия" },
+                                  style = MaterialTheme.typography.titleMedium
+                              )
+                              if (d.text.isNotBlank()) {
+                                  Text(d.text, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                              }
+                              if (d.signs.isNotEmpty()) {
+                                  Text(
+                                      d.signs.joinToString(" ") { "#$it" },
+                                      style = MaterialTheme.typography.labelMedium
+                                  )
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun EditorScreen(vm: DreamViewModel, dream: Dream) {
+              var title by rememberSaveable(dream.id) { mutableStateOf(dream.title) }
+              var text by rememberSaveable(dream.id) { mutableStateOf(dream.text) }
+              var signs by rememberSaveable(dream.id) { mutableStateOf(dream.signs.joinToString(", ")) }
+              var lucid by rememberSaveable(dream.id) { mutableStateOf(dream.lucid) }
+              var clarity by rememberSaveable(dream.id) { mutableStateOf(dream.clarity) }
+              var confirmDelete by remember { mutableStateOf(false) }
+
+              BackHandler { vm.editing = null }
+
+              Column(
+                  Modifier
+                      .fillMaxSize()
+                      .safeDrawingPadding()
+                      .verticalScroll(rememberScrollState())
+                      .padding(16.dp),
+                  verticalArrangement = Arrangement.spacedBy(12.dp)
+              ) {
+                  Text("Сон от ${dream.date.format(dateFormat)}", style = MaterialTheme.typography.headlineSmall)
+                  OutlinedTextField(title, { title = it }, Modifier.fillMaxWidth(),
+                      label = { Text("Название") }, singleLine = true)
+                  OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(),
+                      label = { Text("Что происходило?") }, minLines = 6)
+                  OutlinedTextField(signs, { signs = it }, Modifier.fillMaxWidth(),
+                      label = { Text("Знаки сна через запятую") },
+                      placeholder = { Text("полёт, школа, вода") })
+                  SwitchRow("Я осознал, что сплю", lucid) { lucid = it }
+                  Text("Яркость: $clarity из 5")
+                  Slider(clarity.toFloat(), { clarity = it.roundToInt() }, valueRange = 1f..5f, steps = 3)
+
+                  Button(
+                      onClick = {
+                          vm.save(
+                              dream.copy(
+                                  title = title.trim(),
+                                  text = text.trim(),
+                                  signs = signs.split(",").map { it.trim().lowercase() }
+                                      .filter { it.isNotEmpty() }.distinct(),
+                                  lucid = lucid,
+                                  clarity = clarity
+                              )
+                          )
+                      },
+                      enabled = title.isNotBlank() || text.isNotBlank(),
+                      modifier = Modifier.fillMaxWidth()
+                  ) { Text("Сохранить") }
+                  OutlinedButton({ vm.editing = null }, Modifier.fillMaxWidth()) { Text("Отмена") }
+                  if (vm.exists(dream.id)) {
+                      TextButton({ confirmDelete = true }, Modifier.fillMaxWidth()) {
+                          Text("Удалить", color = MaterialTheme.colorScheme.error)
+                      }
+                  }
+              }
+
+              if (confirmDelete) {
+                  AlertDialog(
+                      onDismissRequest = { confirmDelete = false },
+                      title = { Text("Удалить запись?") },
+                      text = { Text("Восстановить её не получится.") },
+                      confirmButton = { TextButton({ vm.delete(dream.id) }) { Text("Удалить") } },
+                      dismissButton = { TextButton({ confirmDelete = false }) { Text("Отмена") } }
+                  )
+              }
+          }
+
+          @Composable
+          fun PracticeScreen() {
+              val context = LocalContext.current
+              var s by remember { mutableStateOf(Reminders.load(context)) }
+              var wbtbHours by rememberSaveable { mutableStateOf(5f) }
+
+              fun commit(new: ReminderSettings) {
+                  s = new
+                  Reminders.apply(context, new)
+              }
+
+              val permission = rememberLauncherForActivityResult(
+                  ActivityResultContracts.RequestPermission()
+              ) { granted ->
+                  if (granted) commit(s.copy(enabled = true))
+                  else Toast.makeText(context, "Разрешите уведомления в настройках", Toast.LENGTH_LONG).show()
+              }
+
+              ScrollColumn {
+                  Section("Проверки реальности") {
+                      SwitchRow("Напоминания", s.enabled) { on ->
+                          if (on && Build.VERSION.SDK_INT >= 33) {
+                              permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                          } else commit(s.copy(enabled = on))
+                      }
+                      Text("Каждые ${s.interval} ч")
+                      Slider(s.interval.toFloat(), { s = s.copy(interval = it.roundToInt()) },
+                          valueRange = 1f..6f, steps = 4, onValueChangeFinished = { commit(s) })
+                      Text("Начало: ${s.from}:00")
+                      Slider(s.from.toFloat(), { s = s.copy(from = it.roundToInt()) },
+                          valueRange = 6f..12f, steps = 5, onValueChangeFinished = { commit(s) })
+                      Text("Конец: ${s.to}:00")
+                      Slider(s.to.toFloat(), { s = s.copy(to = it.roundToInt()) },
+                          valueRange = 18f..23f, steps = 4, onValueChangeFinished = { commit(s) })
+                      OutlinedButton({ Reminders.show(context) }) { Text("Показать пример") }
+                  }
+                  Section("Будильник WBTB") {
+                      val wake = LocalTime.now().plusMinutes((wbtbHours * 60).toLong())
+                      Text("Нажмите перед сном: будильник разбудит вас для возвращения в сон.")
+                      Text("Через $wbtbHours ч, примерно в ${wake.format(timeFormat)}")
+                      Slider(wbtbHours, { wbtbHours = (it * 2).roundToInt() / 2f },
+                          valueRange = 4f..7f, steps = 5)
+                      Button({ setWbtbAlarm(context, wbtbHours) }) { Text("Поставить будильник") }
+                  }
+              }
+          }
+
+          private fun setWbtbAlarm(context: Context, hours: Float) {
+              val time = LocalTime.now().plusMinutes((hours * 60).toLong())
+              val intent = Intent(AlarmClock.ACTION_SET_ALARM)
+                  .putExtra(AlarmClock.EXTRA_HOUR, time.hour)
+                  .putExtra(AlarmClock.EXTRA_MINUTES, time.minute)
+                  .putExtra(AlarmClock.EXTRA_MESSAGE, "WBTB: в следующем сне я пойму, что сплю")
+                  .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+              try {
+                  context.startActivity(intent)
+                  Toast.makeText(context, "Будильник: ${time.format(timeFormat)}", Toast.LENGTH_LONG).show()
+              } catch (e: ActivityNotFoundException) {
+                  Toast.makeText(context, "Приложение часов не найдено", Toast.LENGTH_LONG).show()
+              }
+          }
+
+          private val techniques = listOf(
+              "Проверка реальности" to
+                  "Несколько раз в день искренне спросите себя: «Я сплю?» Зажмите нос и попробуйте вдохнуть, " +
+                  "посчитайте пальцы, дважды прочитайте текст. Во сне результат часто бывает странным.",
+              "MILD: намерение" to
+                  "1. Проснувшись ночью, вспомните последний сон.\n2. Найдите в нём знак сна.\n" +
+                  "3. Повторяйте: «В следующем сне я вспомню, что сплю».\n" +
+                  "4. Представьте, как осознаёте себя в этом сне, и засыпайте с этой мыслью.",
+              "WBTB: прерванный сон" to
+                  "1. Поспите 4,5–6 часов.\n2. Встаньте на 15–40 минут, избегая яркого экрана.\n" +
+                  "3. Вернитесь в постель и выполните MILD.",
+              "SSILD: циклы внимания" to
+                  "После 4–5 часов сна поочерёдно направляйте внимание на зрение, слух и ощущения тела. " +
+                  "Сделайте несколько быстрых циклов, затем несколько медленных и спокойно засыпайте.",
+              "WILD: вход из бодрствования" to
+                  "После ночного пробуждения лежите расслабленно и наблюдайте за образами, сохраняя осознанность. " +
+                  "Сложная техника. Возможен сонный паралич: он неприятен, но обычно быстро проходит.",
+              "Как удержать сон" to
+                  "Не волнуйтесь, потрите ладони, потрогайте предметы вокруг и рассматривайте детали. " +
+                  "Напоминайте себе: «Это сон».",
+              "Безопасность" to
+                  "Не применяйте WBTB каждую ночь: недосып вреднее, чем пропуск практики. " +
+                  "При психозах, диссоциации, эпилепсии или серьёзных нарушениях сна сначала посоветуйтесь с врачом."
+          )
+
+          @Composable
+          fun TechniquesScreen() = ScrollColumn {
+              techniques.forEach { (title, body) -> Section(title) { Text(body) } }
+          }
+
+          @Composable
+          fun StatsScreen(vm: DreamViewModel) {
+              val dreams = vm.dreams
+              val lucid = dreams.count { it.lucid }
+              val percent = if (dreams.isEmpty()) 0 else lucid * 100 / dreams.size
+              val topSigns = dreams.flatMap { it.signs }.groupingBy { it }.eachCount()
+                  .entries.sortedByDescending { it.value }.take(7)
+
+              ScrollColumn {
+                  Section("Общее") {
+                      Text("Всего снов: ${dreams.size}")
+                      Text("Осознанных: $lucid ($percent%)")
+                      LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
+                      Text("Дней подряд: ${vm.streak()}")
+                      if (dreams.isNotEmpty()) {
+                          Text("Средняя яркость: %.1f из 5".format(dreams.map { it.clarity }.average()))
+                      }
+                  }
+                  Section("Частые знаки сна") {
+                      if (topSigns.isEmpty()) Text("Добавляйте знаки к записям, и здесь появится список.")
+                      topSigns.forEach { Text("#${it.key}: ${it.value}") }
+                  }
+              }
+          }
+
+          @Composable
+          fun ScrollColumn(content: @Composable ColumnScope.() -> Unit) {
+              Column(
+                  Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                  verticalArrangement = Arrangement.spacedBy(12.dp),
+                  content = content
+              )
+          }
+
+          @Composable
+          fun Section(title: String, content: @Composable ColumnScope.() -> Unit) {
+              Card(Modifier.fillMaxWidth()) {
+                  Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Text(title, style = MaterialTheme.typography.titleMedium,
+                          color = MaterialTheme.colorScheme.primary)
+                      content()
+                  }
+              }
+          }
+
+          @Composable
+          fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+              Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                  Text(label, Modifier.weight(1f))
+                  Switch(checked = checked, onCheckedChange = onChange)
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LucidDream
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
